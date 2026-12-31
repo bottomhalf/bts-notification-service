@@ -11,6 +11,8 @@ env:
   profile: "prod"
   SPRING_PROFILES_ACTIVE: "prod"
   SERVER_PORT: "8005"
+  SPRING_CLOUD_KUBERNETES_ENABLED: "false"
+  SPRING_CLOUD_KUBERNETES_DISCOVERY_ENABLED: "false"
 
 resources:
   limits:
