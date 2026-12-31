@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bts-notification-service
+description: A Helm chart for BottomHalf BTS Notification Service
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

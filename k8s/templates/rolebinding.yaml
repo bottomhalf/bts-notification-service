@@ -1,0 +1,17 @@
+{{- if .Values.rbac.create -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "bts-notification-service.fullname" . }}-rolebinding
+  namespace: {{ .Values.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "bts-notification-service.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "bts-notification-service.serviceAccountName" . }}
+    namespace: {{ .Values.namespace | default .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: {{ include "bts-notification-service.fullname" . }}-role
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
