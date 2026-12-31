@@ -1,69 +1,151 @@
-# This workflow will build a Java project with Maven, and cache/restore any dependencies to improve the workflow execution time
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-java-with-maven
+# This workflow builds the Java project with Maven, pushes the image to GitHub Container Registry (GHCR),
+# and deploys to Kubernetes via Helm template without copying files to the server.
 
 name: Java CI with Maven
 
 on:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
   pull_request:
-    branches: [ "main" ]
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: bottomhalf/bts-notification-service
+  HELM_RELEASE: bts-notification-service
+  HELM_CHART_PATH: ./k8s
+  NAMESPACE: bt
+  DEPLOYMENT_NAME: bts-notification-service
 
 jobs:
-  build:
-
+  ci:
+    name: Build, Test & Publish Image
     runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.meta.outputs.sha_tag }}
 
     steps:
-    - uses: actions/checkout@v3
-    - name: Set up JDK 17
-      uses: actions/setup-java@v3
-      with:
-        java-version: '17'
-        distribution: 'temurin'
-        cache: maven
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Build with Maven - Production
-      run: mvn clean install
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: maven
 
-    - name: Get Short SHA
-      id: vars
-      run: echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+      - name: Build with Maven - Production
+        run: mvn clean install
 
-    - uses: mr-smithers-excellent/docker-build-push@v6
-      name: Build & push Docker image
-      with:
-        image: bottomhalflimited/bts-notification-service
-        tags: latest,${{ steps.vars.outputs.sha_short }}
-        registry: docker.io
-        dockerfile: Dockerfile
-        username: ${{ secrets.DOCKER_USERNAME }}
-        password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-    - name: Set up Helm
-      uses: azure/setup-helm@v4
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: SSH to Remote server and deploy
-      run: |
-        install -m 600 -D /dev/null ~/.ssh/id_rsa
-        echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
-        ssh-keyscan -H ${{ secrets.SSH_HOST }} > ~/.ssh/known_hosts
+      - name: Generate metadata and tags
+        id: meta
+        run: |
+          SHA_TAG="${{ github.sha }}"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Primary image tag: ${SHA_TAG}"
 
-    - name: Apply new changes
-      run: |
-        helm template bts-notification-service ./k8s \
-          --values ./k8s/values.yaml \
-          --set image.tag=${{ steps.vars.outputs.sha_short }} \
-          -n bt | ssh -o StrictHostKeyChecking=no ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} "
-            microk8s kubectl apply -n bt -f -
+      - name: Build & push Docker image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.sha_tag }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-            if microk8s kubectl get deployment bts-notification-service -n bt > /dev/null 2>&1; then
-              microk8s kubectl rollout restart deployment bts-notification-service -n bt
-              microk8s kubectl rollout status deployment/bts-notification-service -n bt --timeout=120s
-            fi
-          "
+  cd:
+    name: Deploy to MicroK8s via Helm Template
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
 
-    - name: cleanup
-      run: |
-        echo "Cleaning up SSH credentials"
-        rm -rf ~/.ssh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Setup SSH credentials
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          # Install SSH private key preserving exact format and remove CRLF
+          cat << 'EOF' > ~/.ssh/id_rsa
+          ${{ secrets.SSH_PRIVATE_KEY }}
+          EOF
+          sed -i 's/\r$//' ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+
+          # Validate key syntax
+          ssh-keygen -y -f ~/.ssh/id_rsa > ~/.ssh/id_rsa.pub 2>/dev/null || true
+          chmod 644 ~/.ssh/id_rsa.pub 2>/dev/null || true
+
+      - name: Deploy Helm Manifests and Verify Rollout (No Files Copied)
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          IMAGE_REPO: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          IMAGE_TAG: ${{ needs.ci.outputs.image_tag }}
+        run: |
+          PORT="${SSH_PORT:-22}"
+
+          echo "==> Rendering Helm template locally on runner with image ${IMAGE_REPO}:${IMAGE_TAG}..."
+          helm template "${{ env.HELM_RELEASE }}" "${{ env.HELM_CHART_PATH }}" \
+            --namespace "${{ env.NAMESPACE }}" \
+            --values "${{ env.HELM_CHART_PATH }}/values.yaml" \
+            --values "${{ env.HELM_CHART_PATH }}/values-production.yaml" \
+            --set image.repository="${IMAGE_REPO}" \
+            --set image.tag="${IMAGE_TAG}" > manifest.yaml
+
+          if [ ! -s manifest.yaml ]; then
+            echo "::error::Rendered manifest.yaml is empty! Verify that k8s/templates/ exists and contains templates."
+            exit 1
+          fi
+
+          echo "==> Applying rendered manifests via SSH stdin (zero files copied to remote host)..."
+          ssh -p "$PORT" -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${SSH_USER}@${SSH_HOST}" \
+            "export PATH=\$PATH:/snap/bin; microk8s kubectl apply --namespace ${{ env.NAMESPACE }} -f -" < manifest.yaml
+
+          echo "==> Verifying Deployment rollout status..."
+          ssh -p "$PORT" -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${SSH_USER}@${SSH_HOST}" \
+            "export PATH=\$PATH:/snap/bin; microk8s kubectl rollout status deployment/${{ env.DEPLOYMENT_NAME }} -n ${{ env.NAMESPACE }} --timeout=120s"
+
+          echo "==> Deployment successful! Active Pods:"
+          ssh -p "$PORT" -i ~/.ssh/id_rsa -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "${SSH_USER}@${SSH_HOST}" \
+            "export PATH=\$PATH:/snap/bin; microk8s kubectl get pods -n ${{ env.NAMESPACE }} -l app.kubernetes.io/name=${{ env.DEPLOYMENT_NAME }} -o wide"
+
+          rm -f manifest.yaml
+
+      - name: Cleanup SSH credentials
+        if: always()
+        run: |
+          echo "Cleaning up SSH credentials"
+          rm -rf ~/.ssh

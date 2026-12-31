@@ -1,0 +1,21 @@
+# Production values for bts-notification-service
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/bottomhalf/bts-notification-service
+  pullPolicy: IfNotPresent
+  # Image tag is set dynamically by the CI/CD pipeline (--set image.tag=...)
+
+env:
+  profile: "prod"
+  SPRING_PROFILES_ACTIVE: "prod"
+  SERVER_PORT: "8005"
+
+resources:
+  limits:
+    cpu: 1000m
+    memory: 1024Mi
+  requests:
+    cpu: 100m
+    memory: 512Mi

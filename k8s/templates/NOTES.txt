@@ -1,0 +1,10 @@
+BTS Notification Service has been deployed.
+
+1. In-Cluster Service DNS:
+   http://{{ include "bts-notification-service.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+
+2. Rollout Status:
+   kubectl rollout status deployment/{{ include "bts-notification-service.fullname" . }} -n {{ .Release.Namespace }}
+
+3. Pod Status:
+   kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "bts-notification-service.name" . }}
