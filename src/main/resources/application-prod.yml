@@ -4,7 +4,7 @@ spring:
       enabled: false
 
   kafka:
-    bootstrap-servers: bt-kafka-helm.bt.svc.cluster.local:8010
+    bootstrap-servers: kafka.bt.svc.cluster.local:9092
     consumer:
       group-id: bts_notification_group
       auto-offset-reset: earliest
